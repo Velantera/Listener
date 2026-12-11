@@ -2,7 +2,7 @@ import asyncio
 import os
 import pymongo
 import certifi
-import aiohttp
+from datetime import datetime
 from threading import Thread
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
@@ -17,11 +17,11 @@ MONGO_DB = os.environ.get('MONGO_DB', 'telegram_sessions')
 API_ID = int(os.environ.get('API_ID'))
 API_HASH = os.environ.get('API_HASH')
 
-WORKER_URL = "https://messages-listener.surapheldiriba.workers.dev/add-message"
-
+# Connect to MongoDB
 mongo_client = pymongo.MongoClient(MONGO_URI, tls=True, tlsCAFile=certifi.where())
 db = mongo_client[MONGO_DB]
 sessions_collection = db['sessions']
+messages_collection = db['messages_to_forward']
 
 current_listener = {
     "phone": None,
@@ -44,7 +44,9 @@ async def start_listener(phone_number, session_string, session_id):
             sender = await event.get_sender()
             sender_name = getattr(sender, 'first_name', 'Unknown')
             sender_username = getattr(sender, 'username', None)
-            
+            chat_title = getattr(event.chat, 'title', 'Direct Message')
+
+            # Save message to MongoDB so the Cloudflare Worker can forward it
             payload = {
                 "sessionId": str(session_id),
                 "phoneNumber": phone_number,
@@ -52,18 +54,16 @@ async def start_listener(phone_number, session_string, session_id):
                 "fromUsername": sender_username,
                 "fromName": sender_name,
                 "chatId": event.chat_id,
-                "chatTitle": getattr(event.chat, 'title', 'Direct Message'),
+                "chatTitle": chat_title,
                 "isOutgoing": False,
                 "timestamp": int(event.date.timestamp()),
                 "messageId": event.id,
-                "delivered": False
+                "delivered": False,
+                "savedAt": datetime.utcnow().isoformat()
             }
 
-            print(f"📩 [LISTENER] New message from {sender_name}: {event.raw_text[:30]}...")
-            
-            async with aiohttp.ClientSession() as session:
-                async with session.post(WORKER_URL, json=payload) as response:
-                    print(f"✅ [LISTENER] Forwarded to Worker: {response.status}")
+            messages_collection.insert_one(payload)
+            print(f"💾 [LISTENER] Saved message from {sender_name} to MongoDB (ID: {event.id})")
 
         except Exception as e:
             print(f"❌ [LISTENER] Error handling message: {e}")
@@ -108,7 +108,7 @@ async def main():
         except Exception as e:
             print(f"❌ [MAIN] Error in main loop: {e}")
 
-        await asyncio.sleep(5)
+        await asyncio.sleep(1) # Reduced to 1 second for faster switching
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -120,7 +120,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         pass
 
 def run_web_server():
-    port = int(os.environ.get('PORT', 10000))
+    port = int(os.environ.get('PORT', 8080))
     server = HTTPServer(('0.0.0.0', port), HealthCheckHandler)
     print(f"🌐 [MAIN] Fake Web Server running on port {port}")
     server.serve_forever()

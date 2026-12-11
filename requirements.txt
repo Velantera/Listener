@@ -2,4 +2,3 @@ telethon
 pymongo
 certifi
 python-dotenv
-aiohttp
